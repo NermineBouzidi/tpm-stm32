@@ -22,6 +22,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -61,6 +62,85 @@ int __io_putchar(int ch)
   HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
   return ch;
 }
+
+/* ---------- UART receive: ring buffer filled by interrupt ---------- */
+#define RING_SIZE 64U
+static uint8_t rx_byte;
+static volatile uint8_t ring[RING_SIZE];
+static volatile uint8_t ring_head = 0;
+static uint8_t ring_tail = 0;
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+  {
+    ring[ring_head] = rx_byte;
+    ring_head = (ring_head + 1U) % RING_SIZE;
+    HAL_UART_Receive_IT(&huart2, &rx_byte, 1);   /* wait for next byte */
+  }
+}
+
+/* ---------- Shell ---------- */
+#define APP_VERSION "1.0"
+static char line[64];
+static uint8_t line_len = 0;
+
+static void shell_execute(char *cmd)
+{
+  if (strcmp(cmd, "help") == 0)
+  {
+    printf("Commands:\r\n");
+    printf("  help     show this list\r\n");
+    printf("  version  show application version\r\n");
+    printf("  uptime   time since boot in ms\r\n");
+  }
+  else if (strcmp(cmd, "version") == 0)
+  {
+    printf("Application v%s\r\n", APP_VERSION);
+  }
+  else if (strcmp(cmd, "uptime") == 0)
+  {
+    printf("%lu ms\r\n", (unsigned long)HAL_GetTick());
+  }
+  else
+  {
+    printf("Unknown command: %s (type help)\r\n", cmd);
+  }
+}
+
+static void shell_poll(void)
+{
+  while (ring_tail != ring_head)
+  {
+    char c = (char)ring[ring_tail];
+    ring_tail = (ring_tail + 1U) % RING_SIZE;
+
+    if (c == '\r' || c == '\n')
+    {
+      if (line_len > 0)
+      {
+        line[line_len] = '\0';
+        printf("\r\n");
+        shell_execute(line);
+        line_len = 0;
+        printf("> ");
+      }
+      else if (c == '\r')
+      {
+        printf("\r\n> ");
+      }
+    }
+    else if (c == 0x08 || c == 0x7F)            /* backspace */
+    {
+      if (line_len > 0) { line_len--; printf("\b \b"); }
+    }
+    else if (c >= 32 && line_len < sizeof(line) - 1U)
+    {
+      line[line_len++] = c;
+      printf("%c", c);                          /* echo what you type */
+    }
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -73,7 +153,7 @@ int main(void)
   /* USER CODE BEGIN 1 */
 	SCB->VTOR = 0x08008000;
 	__enable_irq();
-	/* USER CODE END 1 */
+  /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
 
@@ -97,6 +177,8 @@ int main(void)
   /* USER CODE BEGIN 2 */
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("\r\nApplication v1.0 started\r\n");
+  HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+  printf("Type help\r\n> ");
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -106,8 +188,13 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  HAL_GPIO_TogglePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin);
-	  HAL_Delay(100);
+	  static uint32_t last_blink = 0;
+	  if (HAL_GetTick() - last_blink >= 100U)
+	  {
+	    last_blink = HAL_GetTick();
+	    HAL_GPIO_TogglePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin);
+	  }
+	  shell_poll();
   }
   /* USER CODE END 3 */
 }
