@@ -6,7 +6,19 @@ Embedded Security mini-project - 3ING ISEOC
 
 
 
-\- bootloader/  : launches the application
+\## Structure
 
-\- application/ : cryptographic services
+
+
+\- `bootloader/`  : launches the application
+
+\- `application/` : cryptographic services
+
+
+
+\## Overview
+
+
+
+The bootloader initializes the board and jumps to the application at its configured memory address. The application provides the cryptographic services of the TPM-like system.
 
