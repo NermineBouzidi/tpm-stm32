@@ -61,6 +61,39 @@ int __io_putchar(int ch)
   HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
   return ch;
 }
+#define APP_ADDRESS   0x08008000U
+#define RAM_START     0x20000000U
+#define RAM_END       0x20009000U   /* 36 KB of RAM */
+
+static void jump_to_application(void)
+{
+  uint32_t app_stack = *(volatile uint32_t *)APP_ADDRESS;
+  uint32_t app_reset = *(volatile uint32_t *)(APP_ADDRESS + 4U);
+
+  /* Is there a real application? Its stack pointer must point into RAM */
+  if (app_stack < RAM_START || app_stack > RAM_END)
+  {
+    printf("No valid application found\r\n");
+    return;
+  }
+
+  printf("Jumping to application...\r\n");
+
+  /* Leave the chip clean for the application */
+  __disable_irq();
+  SysTick->CTRL = 0;
+  SysTick->LOAD = 0;
+  SysTick->VAL  = 0;
+  NVIC->ICER[0] = 0xFFFFFFFFU;   /* disable all interrupts */
+  NVIC->ICPR[0] = 0xFFFFFFFFU;   /* clear pending interrupts */
+  HAL_UART_DeInit(&huart2);
+  HAL_RCC_DeInit();
+  HAL_DeInit();
+
+  /* Load the application's stack pointer, then run its Reset_Handler */
+  __set_MSP(app_stack);
+  ((void (*)(void))app_reset)();
+}
 /* USER CODE END 0 */
 
 /**
@@ -96,6 +129,7 @@ int main(void)
   /* USER CODE BEGIN 2 */
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("\r\nBootloader v1.0\r\n");
+  jump_to_application();
   /* USER CODE END 2 */
 
   /* Infinite loop */
