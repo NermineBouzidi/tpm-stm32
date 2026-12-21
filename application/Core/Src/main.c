@@ -65,7 +65,7 @@ int __io_putchar(int ch)
 }
 
 /* ---------- UART receive: ring buffer filled by interrupt ---------- */
-#define RING_SIZE 64U
+#define RING_SIZE 256U
 static uint8_t rx_byte;
 static volatile uint8_t ring[RING_SIZE];
 static volatile uint8_t ring_head = 0;
@@ -81,9 +81,139 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
   }
 }
 
+/* ---------- AES-GCM service ---------- */
+#define AES_KEY_SIZE    16U
+#define GCM_NONCE_SIZE  12U
+#define GCM_TAG_SIZE    16U
+#define AES_MAX_PLAIN   32U
+
+/* The AES key lives alone in the last flash page (0x0801F800) */
+__attribute__((section(".aes_key"), used))
+const uint8_t aes_key[AES_KEY_SIZE] =
+{
+  0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+  0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c
+};
+
+/* Additional authenticated data: checked, but not encrypted */
+static const uint8_t aad[] = "TPM";
+
+static uint32_t nonce_counter = 0;
+
+/* No hardware RNG on the G070: nonce = uptime + counter + chip unique ID */
+static void make_nonce(uint8_t nonce[GCM_NONCE_SIZE])
+{
+  uint32_t tick = HAL_GetTick();
+  uint32_t uid  = HAL_GetUIDw0() ^ HAL_GetUIDw1() ^ HAL_GetUIDw2();
+  nonce_counter++;
+  memcpy(&nonce[0], &tick, 4);
+  memcpy(&nonce[4], &nonce_counter, 4);
+  memcpy(&nonce[8], &uid, 4);
+}
+
+static void print_hex(const uint8_t *d, size_t n)
+{
+  for (size_t i = 0; i < n; i++) { printf("%02x", d[i]); }
+}
+
+/* Returns the number of bytes, or -1 if the text is not valid hex */
+static int hex_to_bytes(const char *hex, uint8_t *out, size_t max_out)
+{
+  size_t n = strlen(hex);
+  if (n == 0U || (n % 2U) != 0U || (n / 2U) > max_out) { return -1; }
+
+  for (size_t i = 0; i < n / 2U; i++)
+  {
+    uint8_t v = 0;
+    for (size_t k = 0; k < 2U; k++)
+    {
+      char c = hex[2U * i + k];
+      uint8_t d;
+      if      (c >= '0' && c <= '9') { d = (uint8_t)(c - '0'); }
+      else if (c >= 'a' && c <= 'f') { d = (uint8_t)(c - 'a' + 10); }
+      else if (c >= 'A' && c <= 'F') { d = (uint8_t)(c - 'A' + 10); }
+      else { return -1; }
+      v = (uint8_t)((v << 4) | d);
+    }
+    out[i] = v;
+  }
+  return (int)(n / 2U);
+}
+
+static void cmd_aesenc(const char *text)
+{
+  size_t len = strlen(text);
+  uint8_t nonce[GCM_NONCE_SIZE];
+  uint8_t out[AES_MAX_PLAIN + GCM_TAG_SIZE];
+  size_t out_len = 0;
+
+  if (len == 0U || len > AES_MAX_PLAIN)
+  {
+    printf("Text must be 1 to %u characters\r\n", (unsigned)AES_MAX_PLAIN);
+    return;
+  }
+
+  make_nonce(nonce);
+
+  cmox_cipher_retval_t rv = cmox_aead_encrypt(CMOX_AESFAST_GCMFAST_ENC_ALGO,
+                              (const uint8_t *)text, len,
+                              GCM_TAG_SIZE,
+                              aes_key, AES_KEY_SIZE,
+                              nonce, GCM_NONCE_SIZE,
+                              aad, sizeof(aad) - 1U,
+                              out, &out_len);
+  if (rv != CMOX_CIPHER_SUCCESS)
+  {
+    printf("AES error\r\n");
+    return;
+  }
+
+  /* Output format: nonce | ciphertext | tag */
+  print_hex(nonce, GCM_NONCE_SIZE);
+  print_hex(out, out_len);
+  printf("\r\n");
+}
+
+static void cmd_aesdec(const char *hex)
+{
+  uint8_t blob[GCM_NONCE_SIZE + AES_MAX_PLAIN + GCM_TAG_SIZE];
+  uint8_t plain[AES_MAX_PLAIN + 1U];
+  size_t plain_len = 0;
+
+  int blob_len = hex_to_bytes(hex, blob, sizeof(blob));
+  if (blob_len < (int)(GCM_NONCE_SIZE + 1U + GCM_TAG_SIZE))
+  {
+    printf("Invalid hex input\r\n");
+    return;
+  }
+
+  cmox_cipher_retval_t rv = cmox_aead_decrypt(CMOX_AESFAST_GCMFAST_DEC_ALGO,
+                              &blob[GCM_NONCE_SIZE],
+                              (size_t)blob_len - GCM_NONCE_SIZE,
+                              GCM_TAG_SIZE,
+                              aes_key, AES_KEY_SIZE,
+                              blob, GCM_NONCE_SIZE,
+                              aad, sizeof(aad) - 1U,
+                              plain, &plain_len);
+
+  if (rv == CMOX_CIPHER_AUTH_SUCCESS)
+  {
+    plain[plain_len] = '\0';
+    printf("%s\r\n", plain);
+  }
+  else if (rv == CMOX_CIPHER_AUTH_FAIL)
+  {
+    printf("Authentication failed: data was modified or wrong key\r\n");
+  }
+  else
+  {
+    printf("AES error\r\n");
+  }
+}
+
 /* ---------- Shell ---------- */
 #define APP_VERSION "1.0"
-static char line[64];
+static char line[160];
 static uint8_t line_len = 0;
 
 static void shell_execute(char *cmd)
@@ -95,6 +225,8 @@ static void shell_execute(char *cmd)
     printf("  version        show application version\r\n");
     printf("  uptime         time since boot in ms\r\n");
     printf("  sha256 <text>  SHA-256 hash of the text\r\n");
+    printf("  aesenc <text>  AES-GCM encrypt (max 32 chars)\r\n");
+    printf("  aesdec <hex>   AES-GCM decrypt\r\n");
   }
   else if (strcmp(cmd, "version") == 0)
   {
@@ -126,6 +258,14 @@ static void shell_execute(char *cmd)
       }
       printf("\r\n");
     }
+  }
+  else if (strncmp(cmd, "aesenc ", 7) == 0)
+  {
+    cmd_aesenc(cmd + 7);
+  }
+  else if (strncmp(cmd, "aesdec ", 7) == 0)
+  {
+    cmd_aesdec(cmd + 7);
   }
   else
   {

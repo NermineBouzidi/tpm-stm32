@@ -46,6 +46,7 @@ MEMORY
 {
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 36K
   FLASH    (rx)    : ORIGIN = 0x8008000,   LENGTH = 128K
+  KEY      (r)     : ORIGIN = 0x801F800,   LENGTH = 2K
 }
 
 /* Sections */
@@ -175,7 +176,12 @@ SECTIONS
     . = . + _Min_Stack_Size;
     . = ALIGN(8);
   } >RAM
-
+  
+    .aes_key :
+  {
+    KEEP(*(.aes_key))
+  } >KEY
+  
   /* Remove information from the compiler libraries */
   /DISCARD/ :
   {
