@@ -23,6 +23,7 @@
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include <string.h>
+#include "cmox_crypto.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -90,9 +91,10 @@ static void shell_execute(char *cmd)
   if (strcmp(cmd, "help") == 0)
   {
     printf("Commands:\r\n");
-    printf("  help     show this list\r\n");
-    printf("  version  show application version\r\n");
-    printf("  uptime   time since boot in ms\r\n");
+    printf("  help           show this list\r\n");
+    printf("  version        show application version\r\n");
+    printf("  uptime         time since boot in ms\r\n");
+    printf("  sha256 <text>  SHA-256 hash of the text\r\n");
   }
   else if (strcmp(cmd, "version") == 0)
   {
@@ -101,6 +103,29 @@ static void shell_execute(char *cmd)
   else if (strcmp(cmd, "uptime") == 0)
   {
     printf("%lu ms\r\n", (unsigned long)HAL_GetTick());
+  }
+  else if (strncmp(cmd, "sha256 ", 7) == 0)
+  {
+    const char *msg = cmd + 7;
+    uint8_t digest[CMOX_SHA256_SIZE];
+    size_t digest_len = 0;
+
+    cmox_hash_retval_t rv = cmox_hash_compute(CMOX_SHA256_ALGO,
+                                              (const uint8_t *)msg, strlen(msg),
+                                              digest, CMOX_SHA256_SIZE,
+                                              &digest_len);
+    if (rv != CMOX_HASH_SUCCESS)
+    {
+      printf("SHA-256 error\r\n");
+    }
+    else
+    {
+      for (size_t i = 0; i < digest_len; i++)
+      {
+        printf("%02x", digest[i]);
+      }
+      printf("\r\n");
+    }
   }
   else
   {
