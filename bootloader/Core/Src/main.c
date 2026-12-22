@@ -22,6 +22,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -94,6 +96,186 @@ static void jump_to_application(void)
   __set_MSP(app_stack);
   ((void (*)(void))app_reset)();
 }
+/* ---------- Bootloader configuration shell ---------- */
+#define CFG_FLASH_START    0x08000000U
+#define CFG_FLASH_END      0x08020000U
+#define CFG_PAGE_SIZE      2048U
+#define CFG_APP_FIRST_PAGE 16U   /* pages 0..15 = bootloader (protected) */
+
+static char    cfg_line[200];
+static uint8_t cfg_data[64];
+
+static void read_line(char *buf, uint32_t max)
+{
+  uint32_t n = 0;
+  uint8_t c;
+
+  for (;;)
+  {
+    __HAL_UART_CLEAR_OREFLAG(&huart2);
+    if (HAL_UART_Receive(&huart2, &c, 1, 100) != HAL_OK) { continue; }
+
+    if (c == '\r' || c == '\n')
+    {
+      if (n > 0U) { buf[n] = '\0'; printf("\r\n"); return; }
+    }
+    else if (c == 0x08 || c == 0x7F)
+    {
+      if (n > 0U) { n--; printf("\b \b"); }
+    }
+    else if (c >= 32U && n < (max - 1U))
+    {
+      buf[n++] = (char)c;
+      printf("%c", c);
+    }
+  }
+}
+
+static int hex_to_bytes(const char *hex, uint8_t *out, size_t max_out)
+{
+  size_t n = strlen(hex);
+  if (n == 0U || (n % 2U) != 0U || (n / 2U) > max_out) { return -1; }
+
+  for (size_t i = 0; i < n / 2U; i++)
+  {
+    uint8_t v = 0;
+    for (size_t k = 0; k < 2U; k++)
+    {
+      char c = hex[2U * i + k];
+      uint8_t d;
+      if      (c >= '0' && c <= '9') { d = (uint8_t)(c - '0'); }
+      else if (c >= 'a' && c <= 'f') { d = (uint8_t)(c - 'a' + 10); }
+      else if (c >= 'A' && c <= 'F') { d = (uint8_t)(c - 'A' + 10); }
+      else { return -1; }
+      v = (uint8_t)((v << 4) | d);
+    }
+    out[i] = v;
+  }
+  return (int)(n / 2U);
+}
+
+static void cfg_read(const char *a_addr, const char *a_len)
+{
+  if (a_addr == NULL || a_len == NULL) { printf("usage: read <addr> <len>\r\n"); return; }
+
+  uint32_t addr = strtoul(a_addr, NULL, 0);
+  uint32_t len  = strtoul(a_len, NULL, 0);
+
+  if (len == 0U || len > 256U || addr < CFG_FLASH_START ||
+      addr >= CFG_FLASH_END || len > (CFG_FLASH_END - addr))
+  {
+    printf("Bad range (flash is 0x08000000 - 0x0801FFFF, max 256 bytes)\r\n");
+    return;
+  }
+
+  for (uint32_t i = 0; i < len; i++)
+  {
+    if ((i % 16U) == 0U) { printf("\r\n%08lx: ", (unsigned long)(addr + i)); }
+    printf("%02x ", *(const volatile uint8_t *)(addr + i));
+  }
+  printf("\r\n");
+}
+
+static void cfg_erase(const char *a_page)
+{
+  if (a_page == NULL) { printf("usage: erase <page 16..63>\r\n"); return; }
+
+  uint32_t page = strtoul(a_page, NULL, 0);
+  if (page < CFG_APP_FIRST_PAGE || page >= ((CFG_FLASH_END - CFG_FLASH_START) / CFG_PAGE_SIZE))
+  {
+    printf("Refused: pages 0..15 are the bootloader. Use 16..63\r\n");
+    return;
+  }
+
+  FLASH_EraseInitTypeDef er = {0};
+  uint32_t page_error = 0;
+  er.TypeErase = FLASH_TYPEERASE_PAGES;
+  er.Banks     = FLASH_BANK_1;
+  er.Page      = page;
+  er.NbPages   = 1;
+
+  HAL_FLASH_Unlock();
+  HAL_StatusTypeDef st = HAL_FLASHEx_Erase(&er, &page_error);
+  HAL_FLASH_Lock();
+
+  if (st == HAL_OK) { printf("Page %lu erased\r\n", (unsigned long)page); }
+  else              { printf("Erase failed\r\n"); }
+}
+
+static void cfg_write(const char *a_addr, const char *a_hex)
+{
+  if (a_addr == NULL || a_hex == NULL) { printf("usage: write <addr> <hex>\r\n"); return; }
+
+  uint32_t addr = strtoul(a_addr, NULL, 0);
+  int len = hex_to_bytes(a_hex, cfg_data, sizeof(cfg_data));
+
+  if (len <= 0 || (len % 8) != 0 || (addr % 8U) != 0U)
+  {
+    printf("Need: address multiple of 8 and data length multiple of 8 bytes (16 hex chars)\r\n");
+    return;
+  }
+  if (addr < (CFG_FLASH_START + CFG_APP_FIRST_PAGE * CFG_PAGE_SIZE) ||
+      addr >= CFG_FLASH_END || (uint32_t)len > (CFG_FLASH_END - addr))
+  {
+    printf("Refused: bootloader area is protected (0x08008000 and above only)\r\n");
+    return;
+  }
+
+  uint8_t ok = 1;
+  HAL_FLASH_Unlock();
+  for (int i = 0; i < len; i += 8)
+  {
+    uint64_t dw;
+    memcpy(&dw, &cfg_data[i], 8);
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr + (uint32_t)i, dw) != HAL_OK)
+    {
+      ok = 0;
+      break;
+    }
+  }
+  HAL_FLASH_Lock();
+
+  if (ok && memcmp((const void *)addr, cfg_data, (size_t)len) == 0)
+  {
+    printf("Written and verified (%d bytes)\r\n", len);
+  }
+  else
+  {
+    printf("Write failed (was the page erased first?)\r\n");
+  }
+}
+
+static void config_shell(void)
+{
+  printf("\r\n*** Bootloader configuration shell (type help) ***\r\n> ");
+
+  for (;;)
+  {
+    read_line(cfg_line, sizeof(cfg_line));
+
+    char *cmd = strtok(cfg_line, " ");
+    char *a1  = strtok(NULL, " ");
+    char *a2  = strtok(NULL, " ");
+
+    if (cmd == NULL) { printf("> "); continue; }
+
+    if (strcmp(cmd, "help") == 0)
+    {
+      printf("Commands:\r\n");
+      printf("  read <addr> <len>   dump flash (max 256 bytes)\r\n");
+      printf("  erase <page>        erase one 2 KB page (16..63)\r\n");
+      printf("  write <addr> <hex>  program flash (8-byte aligned, max 64 bytes)\r\n");
+      printf("  boot                leave the shell and start the application\r\n");
+    }
+    else if (strcmp(cmd, "read") == 0)  { cfg_read(a1, a2); }
+    else if (strcmp(cmd, "erase") == 0) { cfg_erase(a1); }
+    else if (strcmp(cmd, "write") == 0) { cfg_write(a1, a2); }
+    else if (strcmp(cmd, "boot") == 0)  { return; }
+    else { printf("Unknown command (type help)\r\n"); }
+
+    printf("> ");
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -129,6 +311,19 @@ int main(void)
   /* USER CODE BEGIN 2 */
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("\r\nBootloader v1.0\r\n");
+  /* Button B1 is on PC13 (pressed = low): set it up as an input with pull-up */
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  GPIO_InitTypeDef btn = {0};
+  btn.Pin  = GPIO_PIN_13;
+  btn.Mode = GPIO_MODE_INPUT;
+  btn.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOC, &btn);
+  HAL_Delay(10);                      /* let the pin level settle */
+
+  if (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET)
+  {
+    config_shell();                   /* returns when you type "boot" */
+  }
   jump_to_application();
   /* USER CODE END 2 */
 
