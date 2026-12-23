@@ -244,6 +244,89 @@ static void cfg_write(const char *a_addr, const char *a_hex)
     printf("Write failed (was the page erased first?)\r\n");
   }
 }
+/* ---------- Security option bytes ---------- */
+static void ob_get_wrp(uint32_t area, uint32_t *start, uint32_t *end)
+{
+  FLASH_OBProgramInitTypeDef ob = {0};
+  ob.WRPArea = area;
+  HAL_FLASHEx_OBGetConfig(&ob);
+  *start = ob.WRPStartOffset;
+  *end   = ob.WRPEndOffset;
+}
+
+static uint8_t ob_bootloader_is_protected(void)
+{
+  uint32_t s, e;
+  ob_get_wrp(OB_WRPAREA_ZONE_A, &s, &e);
+  return (s == 0U && e >= (CFG_APP_FIRST_PAGE - 1U)) ? 1U : 0U;
+}
+
+static void ob_print_status(void)
+{
+  FLASH_OBProgramInitTypeDef ob = {0};
+  uint32_t s, e;
+
+  ob.WRPArea = OB_WRPAREA_ZONE_A;
+  HAL_FLASHEx_OBGetConfig(&ob);
+
+  if (ob.RDPLevel == OB_RDP_LEVEL_0)      { printf("[OB] RDP : level 0 (no read protection)\r\n"); }
+  else if (ob.RDPLevel == OB_RDP_LEVEL_2) { printf("[OB] RDP : level 2 (permanent)\r\n"); }
+  else                                    { printf("[OB] RDP : level 1 (debug reads blocked)\r\n"); }
+
+  ob_get_wrp(OB_WRPAREA_ZONE_A, &s, &e);
+  if (s <= e) { printf("[OB] WRP : pages %lu-%lu write-protected\r\n", (unsigned long)s, (unsigned long)e); }
+  else        { printf("[OB] WRP : off\r\n"); }
+
+  if (ob_bootloader_is_protected()) { printf("[OB] Bootloader is write-protected: OK\r\n"); }
+  else                              { printf("[OB] WARNING: bootloader NOT write-protected (hold B1, then: ob wrp on)\r\n"); }
+}
+
+static void ob_set_wrp(uint8_t enable)
+{
+  FLASH_OBProgramInitTypeDef ob = {0};
+
+  ob.OptionType     = OPTIONBYTE_WRP;
+  ob.WRPArea        = OB_WRPAREA_ZONE_A;
+  /* start > end means "no protection" */
+  ob.WRPStartOffset = enable ? 0U : 63U;
+  ob.WRPEndOffset   = enable ? (CFG_APP_FIRST_PAGE - 1U) : 0U;
+
+  HAL_FLASH_Unlock();
+  HAL_FLASH_OB_Unlock();
+  HAL_StatusTypeDef st = HAL_FLASHEx_OBProgram(&ob);
+
+  if (st == HAL_OK)
+  {
+    printf("Option bytes written. The board resets now...\r\n");
+    HAL_FLASH_OB_Launch();        /* applies the option bytes and resets the chip */
+  }
+  else
+  {
+    printf("Option byte programming failed\r\n");
+  }
+  HAL_FLASH_OB_Lock();
+  HAL_FLASH_Lock();
+}
+
+static void cfg_ob(const char *a1, const char *a2)
+{
+  if (a1 == NULL)
+  {
+    ob_print_status();
+  }
+  else if (strcmp(a1, "wrp") == 0 && a2 != NULL && strcmp(a2, "on") == 0)
+  {
+    ob_set_wrp(1U);
+  }
+  else if (strcmp(a1, "wrp") == 0 && a2 != NULL && strcmp(a2, "off") == 0)
+  {
+    ob_set_wrp(0U);
+  }
+  else
+  {
+    printf("usage: ob | ob wrp on | ob wrp off\r\n");
+  }
+}
 
 static void config_shell(void)
 {
@@ -265,11 +348,13 @@ static void config_shell(void)
       printf("  read <addr> <len>   dump flash (max 256 bytes)\r\n");
       printf("  erase <page>        erase one 2 KB page (16..63)\r\n");
       printf("  write <addr> <hex>  program flash (8-byte aligned, max 64 bytes)\r\n");
+      printf("  ob [wrp on|off]     show option bytes / lock or unlock the bootloader\r\n");
       printf("  boot                leave the shell and start the application\r\n");
     }
     else if (strcmp(cmd, "read") == 0)  { cfg_read(a1, a2); }
     else if (strcmp(cmd, "erase") == 0) { cfg_erase(a1); }
     else if (strcmp(cmd, "write") == 0) { cfg_write(a1, a2); }
+    else if (strcmp(cmd, "ob") == 0)    { cfg_ob(a1, a2); }
     else if (strcmp(cmd, "boot") == 0)  { return; }
     else { printf("Unknown command (type help)\r\n"); }
 
@@ -311,6 +396,7 @@ int main(void)
   /* USER CODE BEGIN 2 */
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("\r\nBootloader v1.0\r\n");
+  ob_print_status();
   /* Button B1 is on PC13 (pressed = low): set it up as an input with pull-up */
   __HAL_RCC_GPIOC_CLK_ENABLE();
   GPIO_InitTypeDef btn = {0};
