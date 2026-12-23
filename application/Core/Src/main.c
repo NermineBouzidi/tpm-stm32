@@ -212,7 +212,7 @@ static void cmd_aesdec(const char *hex)
 }
 
 /* ---------- Shell ---------- */
-#define APP_VERSION "1.0"
+#define APP_VERSION "1.1"
 static char line[160];
 static uint8_t line_len = 0;
 

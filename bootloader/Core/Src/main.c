@@ -328,6 +328,122 @@ static void cfg_ob(const char *a1, const char *a2)
   }
 }
 
+/* ---------- Firmware update over UART ---------- */
+#define FW_CHUNK     64U
+#define FW_APP_ADDR  0x08008000U
+#define FW_MAX_SIZE  (47U * CFG_PAGE_SIZE)   /* pages 16..62; page 63 holds the AES key */
+
+static uint8_t fw_buf[FW_CHUNK];
+
+/* Same CRC32 as Python's zlib.crc32 */
+static uint32_t crc32_update(uint32_t crc, const uint8_t *d, uint32_t n)
+{
+  crc = ~crc;
+  while (n--)
+  {
+    crc ^= *d++;
+    for (int k = 0; k < 8; k++)
+    {
+      crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
+    }
+  }
+  return ~crc;
+}
+
+static int fw_erase_pages(uint32_t first_page, uint32_t nb)
+{
+  FLASH_EraseInitTypeDef er = {0};
+  uint32_t err = 0;
+
+  er.TypeErase = FLASH_TYPEERASE_PAGES;
+  er.Banks     = FLASH_BANK_1;
+  er.Page      = first_page;
+  er.NbPages   = nb;
+
+  HAL_FLASH_Unlock();
+  HAL_StatusTypeDef st = HAL_FLASHEx_Erase(&er, &err);
+  HAL_FLASH_Lock();
+  return (st == HAL_OK) ? 0 : -1;
+}
+
+static int fw_program(uint32_t addr, const uint8_t *data, uint32_t len)
+{
+  int rc = 0;
+
+  HAL_FLASH_Unlock();
+  for (uint32_t i = 0; i < len; i += 8U)
+  {
+    uint64_t dw;
+    memcpy(&dw, &data[i], 8);
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr + i, dw) != HAL_OK)
+    {
+      rc = -1;
+      break;
+    }
+  }
+  HAL_FLASH_Lock();
+  return rc;
+}
+
+static void cfg_fwupdate(const char *a_size)
+{
+  if (a_size == NULL) { printf("usage: fwupdate <size in bytes>\r\n"); return; }
+
+  uint32_t size = strtoul(a_size, NULL, 0);
+  if (size < FW_CHUNK || size > FW_MAX_SIZE)
+  {
+    printf("Bad size (64 .. %lu bytes)\r\n", (unsigned long)FW_MAX_SIZE);
+    return;
+  }
+
+  uint32_t pages = (size + CFG_PAGE_SIZE - 1U) / CFG_PAGE_SIZE;
+  if (fw_erase_pages(CFG_APP_FIRST_PAGE, pages) != 0)
+  {
+    printf("Erase failed\r\n");
+    return;
+  }
+
+  printf("READY\r\n");
+
+  uint32_t chunks = (size + FW_CHUNK - 1U) / FW_CHUNK;
+  for (uint32_t c = 0; c < chunks; c++)
+  {
+    __HAL_UART_CLEAR_OREFLAG(&huart2);
+    if (HAL_UART_Receive(&huart2, fw_buf, FW_CHUNK, 3000) != HAL_OK)
+    {
+      printf("TIMEOUT\r\n");
+      return;
+    }
+    if (fw_program(FW_APP_ADDR + c * FW_CHUNK, fw_buf, FW_CHUNK) != 0)
+    {
+      printf("FLASH ERROR\r\n");
+      return;
+    }
+    uint8_t ack = 'K';
+    HAL_UART_Transmit(&huart2, &ack, 1, 100);
+  }
+
+  uint8_t crc_raw[4];
+  if (HAL_UART_Receive(&huart2, crc_raw, 4, 3000) != HAL_OK)
+  {
+    printf("TIMEOUT (crc)\r\n");
+    return;
+  }
+  uint32_t expected = (uint32_t)crc_raw[0] | ((uint32_t)crc_raw[1] << 8) |
+                      ((uint32_t)crc_raw[2] << 16) | ((uint32_t)crc_raw[3] << 24);
+  uint32_t computed = crc32_update(0U, (const uint8_t *)FW_APP_ADDR, size);
+
+  if (computed == expected)
+  {
+    printf("UPDATE OK (%lu bytes, crc %08lx)\r\n", (unsigned long)size, (unsigned long)computed);
+  }
+  else
+  {
+    fw_erase_pages(CFG_APP_FIRST_PAGE, 1U);   /* a broken image must not boot */
+    printf("CRC ERROR: application erased\r\n");
+  }
+}
+
 static void config_shell(void)
 {
   printf("\r\n*** Bootloader configuration shell (type help) ***\r\n> ");
@@ -349,13 +465,15 @@ static void config_shell(void)
       printf("  erase <page>        erase one 2 KB page (16..63)\r\n");
       printf("  write <addr> <hex>  program flash (8-byte aligned, max 64 bytes)\r\n");
       printf("  ob [wrp on|off]     show option bytes / lock or unlock the bootloader\r\n");
+      printf("  fwupdate <size>     receive a new application (use tools/fw_update.py)\r\n");
       printf("  boot                leave the shell and start the application\r\n");
     }
-    else if (strcmp(cmd, "read") == 0)  { cfg_read(a1, a2); }
-    else if (strcmp(cmd, "erase") == 0) { cfg_erase(a1); }
-    else if (strcmp(cmd, "write") == 0) { cfg_write(a1, a2); }
-    else if (strcmp(cmd, "ob") == 0)    { cfg_ob(a1, a2); }
-    else if (strcmp(cmd, "boot") == 0)  { return; }
+    else if (strcmp(cmd, "read") == 0)     { cfg_read(a1, a2); }
+    else if (strcmp(cmd, "erase") == 0)    { cfg_erase(a1); }
+    else if (strcmp(cmd, "write") == 0)    { cfg_write(a1, a2); }
+    else if (strcmp(cmd, "ob") == 0)       { cfg_ob(a1, a2); }
+    else if (strcmp(cmd, "fwupdate") == 0) { cfg_fwupdate(a1); }
+    else if (strcmp(cmd, "boot") == 0)     { return; }
     else { printf("Unknown command (type help)\r\n"); }
 
     printf("> ");
