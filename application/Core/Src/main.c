@@ -225,6 +225,7 @@ static void shell_execute(char *cmd)
     printf("  version        show application version\r\n");
     printf("  uptime         time since boot in ms\r\n");
     printf("  sha256 <text>  SHA-256 hash of the text\r\n");
+    printf("  sha224 <text>  SHA-224 hash of the text\r\n");
     printf("  aesenc <text>  AES-GCM encrypt (max 32 chars)\r\n");
     printf("  aesdec <hex>   AES-GCM decrypt\r\n");
   }
@@ -249,6 +250,29 @@ static void shell_execute(char *cmd)
     if (rv != CMOX_HASH_SUCCESS)
     {
       printf("SHA-256 error\r\n");
+    }
+    else
+    {
+      for (size_t i = 0; i < digest_len; i++)
+      {
+        printf("%02x", digest[i]);
+      }
+      printf("\r\n");
+    }
+  }
+  else if (strncmp(cmd, "sha224 ", 7) == 0)
+  {
+    const char *msg = cmd + 7;
+    uint8_t digest[CMOX_SHA224_SIZE];
+    size_t digest_len = 0;
+
+    cmox_hash_retval_t rv = cmox_hash_compute(CMOX_SHA224_ALGO,
+                                              (const uint8_t *)msg, strlen(msg),
+                                              digest, CMOX_SHA224_SIZE,
+                                              &digest_len);
+    if (rv != CMOX_HASH_SUCCESS)
+    {
+      printf("SHA-224 error\r\n");
     }
     else
     {
