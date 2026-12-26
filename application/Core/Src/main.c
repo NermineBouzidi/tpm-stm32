@@ -340,7 +340,7 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-	SCB->VTOR = 0x08008000;
+	SCB->VTOR = 0x0800C000;
 	__enable_irq();
   /* USER CODE END 1 */
 

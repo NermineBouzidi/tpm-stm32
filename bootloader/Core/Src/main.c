@@ -24,6 +24,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "cmox_crypto.h"
+#include "public_key.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -63,7 +65,7 @@ int __io_putchar(int ch)
   HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
   return ch;
 }
-#define APP_ADDRESS   0x08008000U
+#define APP_ADDRESS   0x0800C000U
 #define RAM_START     0x20000000U
 #define RAM_END       0x20009000U   /* 36 KB of RAM */
 
@@ -100,7 +102,7 @@ static void jump_to_application(void)
 #define CFG_FLASH_START    0x08000000U
 #define CFG_FLASH_END      0x08020000U
 #define CFG_PAGE_SIZE      2048U
-#define CFG_APP_FIRST_PAGE 16U   /* pages 0..15 = bootloader (protected) */
+#define CFG_APP_FIRST_PAGE 24U   /* pages 0..23 = bootloader (protected) */
 
 static char    cfg_line[200];
 static uint8_t cfg_data[64];
@@ -178,12 +180,12 @@ static void cfg_read(const char *a_addr, const char *a_len)
 
 static void cfg_erase(const char *a_page)
 {
-  if (a_page == NULL) { printf("usage: erase <page 16..63>\r\n"); return; }
+  if (a_page == NULL) { printf("usage: erase <page 24..63>\r\n"); return; }
 
   uint32_t page = strtoul(a_page, NULL, 0);
   if (page < CFG_APP_FIRST_PAGE || page >= ((CFG_FLASH_END - CFG_FLASH_START) / CFG_PAGE_SIZE))
   {
-    printf("Refused: pages 0..15 are the bootloader. Use 16..63\r\n");
+    printf("Refused: pages 0..23 are the bootloader. Use 24..63\r\n");
     return;
   }
 
@@ -217,7 +219,7 @@ static void cfg_write(const char *a_addr, const char *a_hex)
   if (addr < (CFG_FLASH_START + CFG_APP_FIRST_PAGE * CFG_PAGE_SIZE) ||
       addr >= CFG_FLASH_END || (uint32_t)len > (CFG_FLASH_END - addr))
   {
-    printf("Refused: bootloader area is protected (0x08008000 and above only)\r\n");
+    printf("Refused: bootloader area is protected (0x0800C000 and above only)\r\n");
     return;
   }
 
@@ -328,12 +330,25 @@ static void cfg_ob(const char *a1, const char *a2)
   }
 }
 
-/* ---------- Firmware update over UART ---------- */
-#define FW_CHUNK     64U
-#define FW_APP_ADDR  0x08008000U
-#define FW_MAX_SIZE  (47U * CFG_PAGE_SIZE)   /* pages 16..62; page 63 holds the AES key */
+/* ---------- Firmware update + application authentication ---------- */
+#define FW_CHUNK       64U
+#define FW_APP_ADDR    0x0800C000U
+#define SIG_PAGE       62U                                        /* signature block page */
+#define SIG_ADDR       (CFG_FLASH_START + SIG_PAGE * CFG_PAGE_SIZE) /* 0x0801F000 */
+#define SIG_BLOCK_LEN  72U
+#define APP_MAX_SIZE   ((SIG_PAGE - CFG_APP_FIRST_PAGE) * CFG_PAGE_SIZE) /* pages 16..61 */
 
-static uint8_t fw_buf[FW_CHUNK];
+typedef struct
+{
+  uint32_t size;          /* application size in bytes */
+  uint32_t reserved;
+  uint8_t  signature[64]; /* ECDSA P-256, r || s */
+} sig_block_t;
+
+static uint8_t  fw_buf[FW_CHUNK];
+static uint8_t  sig_raw[SIG_BLOCK_LEN];
+static uint8_t  ecc_work[2000];
+static cmox_ecc_handle_t ecc_ctx;
 
 /* Same CRC32 as Python's zlib.crc32 */
 static uint32_t crc32_update(uint32_t crc, const uint8_t *d, uint32_t n)
@@ -385,19 +400,64 @@ static int fw_program(uint32_t addr, const uint8_t *data, uint32_t len)
   return rc;
 }
 
+/* Returns 1 if the application carries a valid signature, 0 otherwise */
+static uint8_t verify_application(void)
+{
+  const sig_block_t *sb = (const sig_block_t *)SIG_ADDR;
+  uint8_t digest[CMOX_SHA256_SIZE];
+  size_t digest_len = 0;
+  uint32_t fault_check = CMOX_ECC_AUTH_FAIL;
+
+  uint32_t size = sb->size;
+  if (size == 0U || size > APP_MAX_SIZE)
+  {
+    printf("[SIG] no signature found\r\n");
+    return 0;
+  }
+
+  /* 1. fingerprint (SHA-256) of the application in flash */
+  if (cmox_hash_compute(CMOX_SHA256_ALGO,
+                        (const uint8_t *)FW_APP_ADDR, size,
+                        digest, CMOX_SHA256_SIZE, &digest_len) != CMOX_HASH_SUCCESS)
+  {
+    printf("[SIG] hash error\r\n");
+    return 0;
+  }
+
+  /* 2. check the signature with the public key stored in the bootloader */
+  cmox_ecc_construct(&ecc_ctx, CMOX_MATH_FUNCS_SUPERFAST256, ecc_work, sizeof(ecc_work));
+  cmox_ecc_retval_t rv = cmox_ecdsa_verify(&ecc_ctx, CMOX_ECC_SECP256R1_HIGHMEM,
+                                           app_public_key, sizeof(app_public_key),
+                                           digest, CMOX_SHA256_SIZE,
+                                           sb->signature, sizeof(sb->signature),
+                                           &fault_check);
+  cmox_ecc_cleanup(&ecc_ctx);
+
+  if (rv == CMOX_ECC_AUTH_SUCCESS && fault_check == CMOX_ECC_AUTH_SUCCESS)
+  {
+    printf("[SIG] application signature: OK (%lu bytes)\r\n", (unsigned long)size);
+    return 1;
+  }
+
+  printf("[SIG] application signature: INVALID\r\n");
+  return 0;
+}
+
 static void cfg_fwupdate(const char *a_size)
 {
   if (a_size == NULL) { printf("usage: fwupdate <size in bytes>\r\n"); return; }
 
   uint32_t size = strtoul(a_size, NULL, 0);
-  if (size < FW_CHUNK || size > FW_MAX_SIZE)
+  if (size < FW_CHUNK || size > APP_MAX_SIZE)
   {
-    printf("Bad size (64 .. %lu bytes)\r\n", (unsigned long)FW_MAX_SIZE);
+    printf("Bad size (64 .. %lu bytes)\r\n", (unsigned long)APP_MAX_SIZE);
     return;
   }
 
+  /* Erase the signature first: a half-written image can never be accepted */
   uint32_t pages = (size + CFG_PAGE_SIZE - 1U) / CFG_PAGE_SIZE;
-  if (fw_erase_pages(CFG_APP_FIRST_PAGE, pages) != 0)
+  if (fw_erase_pages(SIG_PAGE, 1U) != 0 ||
+      fw_erase_pages(CFG_APP_FIRST_PAGE, pages) != 0)
   {
     printf("Erase failed\r\n");
     return;
@@ -433,14 +493,35 @@ static void cfg_fwupdate(const char *a_size)
                       ((uint32_t)crc_raw[2] << 16) | ((uint32_t)crc_raw[3] << 24);
   uint32_t computed = crc32_update(0U, (const uint8_t *)FW_APP_ADDR, size);
 
-  if (computed == expected)
+  if (computed != expected)
+  {
+    fw_erase_pages(CFG_APP_FIRST_PAGE, 1U);   /* a broken image must not boot */
+    printf("CRC ERROR: application erased\r\n");
+    return;
+  }
+
+  /* CRC is fine: ask the PC for the signature block (72 bytes) */
+  uint8_t req = 'S';
+  HAL_UART_Transmit(&huart2, &req, 1, 100);
+  __HAL_UART_CLEAR_OREFLAG(&huart2);
+  if (HAL_UART_Receive(&huart2, sig_raw, SIG_BLOCK_LEN, 3000) != HAL_OK)
+  {
+    printf("TIMEOUT (signature)\r\n");
+    return;
+  }
+  if (fw_program(SIG_ADDR, sig_raw, SIG_BLOCK_LEN) != 0)
+  {
+    printf("FLASH ERROR (signature)\r\n");
+    return;
+  }
+
+  if (verify_application())
   {
     printf("UPDATE OK (%lu bytes, crc %08lx)\r\n", (unsigned long)size, (unsigned long)computed);
   }
   else
   {
-    fw_erase_pages(CFG_APP_FIRST_PAGE, 1U);   /* a broken image must not boot */
-    printf("CRC ERROR: application erased\r\n");
+    printf("UPDATE REJECTED: signature invalid\r\n");
   }
 }
 
@@ -462,7 +543,7 @@ static void config_shell(void)
     {
       printf("Commands:\r\n");
       printf("  read <addr> <len>   dump flash (max 256 bytes)\r\n");
-      printf("  erase <page>        erase one 2 KB page (16..63)\r\n");
+      printf("  erase <page>        erase one 2 KB page (24..63)\r\n");
       printf("  write <addr> <hex>  program flash (8-byte aligned, max 64 bytes)\r\n");
       printf("  ob [wrp on|off]     show option bytes / lock or unlock the bootloader\r\n");
       printf("  fwupdate <size>     receive a new application (use tools/fw_update.py)\r\n");
@@ -515,6 +596,7 @@ int main(void)
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("\r\nBootloader v1.0\r\n");
   ob_print_status();
+
   /* Button B1 is on PC13 (pressed = low): set it up as an input with pull-up */
   __HAL_RCC_GPIOC_CLK_ENABLE();
   GPIO_InitTypeDef btn = {0};
@@ -522,13 +604,26 @@ int main(void)
   btn.Mode = GPIO_MODE_INPUT;
   btn.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOC, &btn);
-  HAL_Delay(10);                      /* let the pin level settle */
+  HAL_Delay(10);
 
-  if (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET)
+  uint8_t force_shell = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET) ? 1U : 0U;
+
+  for (;;)
   {
-    config_shell();                   /* returns when you type "boot" */
+    if (force_shell)
+    {
+      config_shell();               /* returns when you type "boot" */
+      force_shell = 0U;
+    }
+
+    if (verify_application())
+    {
+      jump_to_application();        /* only returns if the jump was refused */
+    }
+
+    printf("Application not started: staying in the configuration shell\r\n");
+    force_shell = 1U;
   }
-  jump_to_application();
   /* USER CODE END 2 */
 
   /* Infinite loop */
