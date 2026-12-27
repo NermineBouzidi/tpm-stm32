@@ -2,7 +2,7 @@
 
 Embedded Security mini-project, 3ING ISEOC.
 
-**Team:** _Name 1, Name 2, Name 3_
+**Team:** Nermine BOUZIDI, Nourhen KHELIFI
 
 A small "Trusted Platform Module" built on an STM32G070RB microcontroller. It is made of two programs:
 
