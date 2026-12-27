@@ -81,11 +81,16 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
   }
 }
 
-/* ---------- AES-GCM service ---------- */
+/* =====================================================================
+ *  CRYPTO SERVICE  (privileged: it runs inside the SVC handler)
+ * ===================================================================== */
 #define AES_KEY_SIZE    16U
 #define GCM_NONCE_SIZE  12U
 #define GCM_TAG_SIZE    16U
 #define AES_MAX_PLAIN   32U
+
+#define RAM_START_ADDR  0x20000000U
+#define RAM_END_ADDR    0x20009000U
 
 /* The AES key lives alone in the last flash page (0x0801F800) */
 __attribute__((section(".aes_key"), used))
@@ -101,7 +106,7 @@ static const uint8_t aad[] = "TPM";
 static uint32_t nonce_counter = 0;
 
 /* No hardware RNG on the G070: nonce = uptime + counter + chip unique ID */
-static void make_nonce(uint8_t nonce[GCM_NONCE_SIZE])
+static void make_nonce(uint8_t *nonce)
 {
   uint32_t tick = HAL_GetTick();
   uint32_t uid  = HAL_GetUIDw0() ^ HAL_GetUIDw1() ^ HAL_GetUIDw2();
@@ -111,6 +116,195 @@ static void make_nonce(uint8_t nonce[GCM_NONCE_SIZE])
   memcpy(&nonce[8], &uid, 4);
 }
 
+/* A request written by the shell and read by the crypto service */
+typedef struct
+{
+  const uint8_t *in;
+  uint32_t       in_len;
+  uint8_t       *out;
+  uint32_t       out_cap;   /* size of the output buffer */
+  uint32_t       out_len;   /* filled by the service */
+} crypto_req_t;
+
+#define CRYPTO_SHA256    1U
+#define CRYPTO_SHA224    2U
+#define CRYPTO_AES_ENC   3U
+#define CRYPTO_AES_DEC   4U
+
+#define CRYPTO_OK         0
+#define CRYPTO_ERR_PARAM (-1)
+#define CRYPTO_ERR_FAIL  (-2)
+#define CRYPTO_ERR_AUTH  (-3)
+
+/* The service never trusts the pointers it receives: they must lie in RAM */
+static uint8_t in_user_ram(uint32_t addr, uint32_t len)
+{
+  return (addr >= RAM_START_ADDR) && (addr <= RAM_END_ADDR) &&
+         (len <= (RAM_END_ADDR - addr));
+}
+
+static int32_t crypto_service(uint32_t id, crypto_req_t *user_req)
+{
+  crypto_req_t r;
+  size_t n = 0;
+  int32_t status = CRYPTO_ERR_PARAM;
+
+  if (!in_user_ram((uint32_t)user_req, sizeof(crypto_req_t)))
+  {
+    return CRYPTO_ERR_PARAM;
+  }
+  r = *user_req;                     /* work on a private copy */
+  r.out_len = 0;
+
+  if (r.in_len == 0U ||
+      !in_user_ram((uint32_t)r.in, r.in_len) ||
+      !in_user_ram((uint32_t)r.out, r.out_cap))
+  {
+    return CRYPTO_ERR_PARAM;
+  }
+
+  switch (id)
+  {
+    case CRYPTO_SHA256:
+      if (r.out_cap >= CMOX_SHA256_SIZE)
+      {
+        if (cmox_hash_compute(CMOX_SHA256_ALGO, r.in, r.in_len,
+                              r.out, CMOX_SHA256_SIZE, &n) == CMOX_HASH_SUCCESS)
+        { r.out_len = (uint32_t)n; status = CRYPTO_OK; }
+        else { status = CRYPTO_ERR_FAIL; }
+      }
+      break;
+
+    case CRYPTO_SHA224:
+      if (r.out_cap >= CMOX_SHA224_SIZE)
+      {
+        if (cmox_hash_compute(CMOX_SHA224_ALGO, r.in, r.in_len,
+                              r.out, CMOX_SHA224_SIZE, &n) == CMOX_HASH_SUCCESS)
+        { r.out_len = (uint32_t)n; status = CRYPTO_OK; }
+        else { status = CRYPTO_ERR_FAIL; }
+      }
+      break;
+
+    case CRYPTO_AES_ENC:
+      if (r.in_len <= AES_MAX_PLAIN &&
+          r.out_cap >= (GCM_NONCE_SIZE + r.in_len + GCM_TAG_SIZE))
+      {
+        make_nonce(r.out);           /* output = nonce | ciphertext | tag */
+        if (cmox_aead_encrypt(CMOX_AESFAST_GCMFAST_ENC_ALGO,
+                              r.in, r.in_len, GCM_TAG_SIZE,
+                              aes_key, AES_KEY_SIZE,
+                              r.out, GCM_NONCE_SIZE,
+                              aad, sizeof(aad) - 1U,
+                              r.out + GCM_NONCE_SIZE, &n) == CMOX_CIPHER_SUCCESS)
+        { r.out_len = GCM_NONCE_SIZE + (uint32_t)n; status = CRYPTO_OK; }
+        else { status = CRYPTO_ERR_FAIL; }
+      }
+      break;
+
+    case CRYPTO_AES_DEC:
+      if (r.in_len >= (GCM_NONCE_SIZE + 1U + GCM_TAG_SIZE) &&
+          r.in_len <= (GCM_NONCE_SIZE + AES_MAX_PLAIN + GCM_TAG_SIZE) &&
+          r.out_cap >= (r.in_len - GCM_NONCE_SIZE - GCM_TAG_SIZE))
+      {
+        cmox_cipher_retval_t rv = cmox_aead_decrypt(CMOX_AESFAST_GCMFAST_DEC_ALGO,
+                              r.in + GCM_NONCE_SIZE, r.in_len - GCM_NONCE_SIZE,
+                              GCM_TAG_SIZE,
+                              aes_key, AES_KEY_SIZE,
+                              r.in, GCM_NONCE_SIZE,
+                              aad, sizeof(aad) - 1U,
+                              r.out, &n);
+        if (rv == CMOX_CIPHER_AUTH_SUCCESS)
+        { r.out_len = (uint32_t)n; status = CRYPTO_OK; }
+        else if (rv == CMOX_CIPHER_AUTH_FAIL)
+        { status = CRYPTO_ERR_AUTH; }
+        else
+        { status = CRYPTO_ERR_FAIL; }
+      }
+      break;
+
+    default:
+      break;
+  }
+
+  user_req->out_len = r.out_len;
+  return status;
+}
+
+/* Called by the SVC handler with a pointer to the registers pushed by the
+ * CPU when the shell executed "svc 0": frame[0] = r0 (id), frame[1] = r1 (request) */
+void svc_dispatch(uint32_t *frame)
+{
+  frame[0] = (uint32_t)crypto_service(frame[0], (crypto_req_t *)frame[1]);
+}
+
+/* The "window": entered by the "svc 0" instruction */
+__attribute__((naked)) void SVC_Handler(void)
+{
+  __asm volatile (
+    "mov  r0, sp             \n"
+    "ldr  r1, =svc_dispatch  \n"
+    "bx   r1                 \n"
+  );
+}
+
+/* What the shell calls to use the crypto service */
+static int32_t crypto_call(uint32_t id, crypto_req_t *req)
+{
+  register uint32_t r0 __asm("r0") = id;
+  register uint32_t r1 __asm("r1") = (uint32_t)req;
+  __asm volatile ("svc 0" : "+r"(r0) : "r"(r1) : "memory");
+  return (int32_t)r0;
+}
+
+/* =====================================================================
+ *  MPU (configured and enabled in stage B)
+ * ===================================================================== */
+#define MPU_AP_PRIV_ONLY  1U    /* privileged read/write, unprivileged: no access */
+#define MPU_AP_USER_RO    2U    /* privileged read/write, unprivileged read-only  */
+#define MPU_AP_FULL       3U    /* everybody read/write                           */
+
+#define MPU_ATTR_FLASH    (1UL << 17)                     /* normal, cacheable      */
+#define MPU_ATTR_RAM      ((1UL << 18) | (1UL << 17) | (1UL << 16))
+#define MPU_ATTR_DEVICE   ((1UL << 18) | (1UL << 16))     /* shareable device       */
+
+static void mpu_set_region(uint32_t nr, uint32_t base, uint32_t size_log2,
+                           uint32_t ap, uint32_t xn, uint32_t attr)
+{
+  MPU->RNR  = nr;
+  MPU->RBAR = base;
+  MPU->RASR = (xn << 28) | (ap << 24) | attr | ((size_log2 - 1U) << 1) | 1U;
+}
+
+static void mpu_init(void)
+{
+  __DMB();
+  MPU->CTRL = 0;
+
+  mpu_set_region(0, 0x08000000U, 17U, MPU_AP_USER_RO, 0U, MPU_ATTR_FLASH);   /* flash 128 KB: read + run */
+  mpu_set_region(1, 0x20000000U, 15U, MPU_AP_FULL,    1U, MPU_ATTR_RAM);     /* RAM 32 KB                */
+  mpu_set_region(2, 0x20008000U, 12U, MPU_AP_FULL,    1U, MPU_ATTR_RAM);     /* last 4 KB of RAM         */
+  mpu_set_region(3, 0x40000000U, 18U, MPU_AP_FULL,    1U, MPU_ATTR_DEVICE);  /* APB + AHB peripherals    */
+  mpu_set_region(4, 0x50000000U, 13U, MPU_AP_FULL,    1U, MPU_ATTR_DEVICE);  /* GPIO ports               */
+  mpu_set_region(5, 0x0801F800U, 11U, MPU_AP_PRIV_ONLY, 1U, MPU_ATTR_FLASH); /* AES key page: locked     */
+
+  MPU->RNR = 6U; MPU->RASR = 0U;     /* regions 6 and 7 unused */
+  MPU->RNR = 7U; MPU->RASR = 0U;
+
+  /* PRIVDEFENA: privileged code keeps the normal memory map for the rest */
+  MPU->CTRL = MPU_CTRL_ENABLE_Msk | MPU_CTRL_PRIVDEFENA_Msk;
+  __DSB();
+  __ISB();
+}
+
+static void drop_privilege(void)
+{
+  __set_CONTROL(__get_CONTROL() | 1U);   /* nPRIV = 1: thread mode becomes unprivileged */
+  __ISB();
+}
+
+/* =====================================================================
+ *  SHELL (will be unprivileged in stage B)
+ * ===================================================================== */
 static void print_hex(const uint8_t *d, size_t n)
 {
   for (size_t i = 0; i < n; i++) { printf("%02x", d[i]); }
@@ -140,37 +334,38 @@ static int hex_to_bytes(const char *hex, uint8_t *out, size_t max_out)
   return (int)(n / 2U);
 }
 
+static void cmd_hash(uint32_t id, const char *text)
+{
+  uint8_t digest[CMOX_SHA256_SIZE];
+  crypto_req_t rq = { (const uint8_t *)text, (uint32_t)strlen(text),
+                      digest, sizeof(digest), 0U };
+
+  if (crypto_call(id, &rq) != CRYPTO_OK)
+  {
+    printf("Hash error\r\n");
+    return;
+  }
+  print_hex(digest, rq.out_len);
+  printf("\r\n");
+}
+
 static void cmd_aesenc(const char *text)
 {
-  size_t len = strlen(text);
-  uint8_t nonce[GCM_NONCE_SIZE];
-  uint8_t out[AES_MAX_PLAIN + GCM_TAG_SIZE];
-  size_t out_len = 0;
+  uint8_t out[GCM_NONCE_SIZE + AES_MAX_PLAIN + GCM_TAG_SIZE];
+  uint32_t len = (uint32_t)strlen(text);
+  crypto_req_t rq = { (const uint8_t *)text, len, out, sizeof(out), 0U };
 
   if (len == 0U || len > AES_MAX_PLAIN)
   {
     printf("Text must be 1 to %u characters\r\n", (unsigned)AES_MAX_PLAIN);
     return;
   }
-
-  make_nonce(nonce);
-
-  cmox_cipher_retval_t rv = cmox_aead_encrypt(CMOX_AESFAST_GCMFAST_ENC_ALGO,
-                              (const uint8_t *)text, len,
-                              GCM_TAG_SIZE,
-                              aes_key, AES_KEY_SIZE,
-                              nonce, GCM_NONCE_SIZE,
-                              aad, sizeof(aad) - 1U,
-                              out, &out_len);
-  if (rv != CMOX_CIPHER_SUCCESS)
+  if (crypto_call(CRYPTO_AES_ENC, &rq) != CRYPTO_OK)
   {
     printf("AES error\r\n");
     return;
   }
-
-  /* Output format: nonce | ciphertext | tag */
-  print_hex(nonce, GCM_NONCE_SIZE);
-  print_hex(out, out_len);
+  print_hex(out, rq.out_len);       /* nonce | ciphertext | tag */
   printf("\r\n");
 }
 
@@ -178,7 +373,6 @@ static void cmd_aesdec(const char *hex)
 {
   uint8_t blob[GCM_NONCE_SIZE + AES_MAX_PLAIN + GCM_TAG_SIZE];
   uint8_t plain[AES_MAX_PLAIN + 1U];
-  size_t plain_len = 0;
 
   int blob_len = hex_to_bytes(hex, blob, sizeof(blob));
   if (blob_len < (int)(GCM_NONCE_SIZE + 1U + GCM_TAG_SIZE))
@@ -187,21 +381,15 @@ static void cmd_aesdec(const char *hex)
     return;
   }
 
-  cmox_cipher_retval_t rv = cmox_aead_decrypt(CMOX_AESFAST_GCMFAST_DEC_ALGO,
-                              &blob[GCM_NONCE_SIZE],
-                              (size_t)blob_len - GCM_NONCE_SIZE,
-                              GCM_TAG_SIZE,
-                              aes_key, AES_KEY_SIZE,
-                              blob, GCM_NONCE_SIZE,
-                              aad, sizeof(aad) - 1U,
-                              plain, &plain_len);
+  crypto_req_t rq = { blob, (uint32_t)blob_len, plain, AES_MAX_PLAIN, 0U };
+  int32_t st = crypto_call(CRYPTO_AES_DEC, &rq);
 
-  if (rv == CMOX_CIPHER_AUTH_SUCCESS)
+  if (st == CRYPTO_OK)
   {
-    plain[plain_len] = '\0';
+    plain[rq.out_len] = '\0';
     printf("%s\r\n", plain);
   }
-  else if (rv == CMOX_CIPHER_AUTH_FAIL)
+  else if (st == CRYPTO_ERR_AUTH)
   {
     printf("Authentication failed: data was modified or wrong key\r\n");
   }
@@ -211,8 +399,7 @@ static void cmd_aesdec(const char *hex)
   }
 }
 
-/* ---------- Shell ---------- */
-#define APP_VERSION "1.1"
+#define APP_VERSION "1.0"
 static char line[160];
 static uint8_t line_len = 0;
 
@@ -228,6 +415,7 @@ static void shell_execute(char *cmd)
     printf("  sha224 <text>  SHA-224 hash of the text\r\n");
     printf("  aesenc <text>  AES-GCM encrypt (max 32 chars)\r\n");
     printf("  aesdec <hex>   AES-GCM decrypt\r\n");
+    printf("  readkey        attack demo: read the AES key directly\r\n");
   }
   else if (strcmp(cmd, "version") == 0)
   {
@@ -239,49 +427,11 @@ static void shell_execute(char *cmd)
   }
   else if (strncmp(cmd, "sha256 ", 7) == 0)
   {
-    const char *msg = cmd + 7;
-    uint8_t digest[CMOX_SHA256_SIZE];
-    size_t digest_len = 0;
-
-    cmox_hash_retval_t rv = cmox_hash_compute(CMOX_SHA256_ALGO,
-                                              (const uint8_t *)msg, strlen(msg),
-                                              digest, CMOX_SHA256_SIZE,
-                                              &digest_len);
-    if (rv != CMOX_HASH_SUCCESS)
-    {
-      printf("SHA-256 error\r\n");
-    }
-    else
-    {
-      for (size_t i = 0; i < digest_len; i++)
-      {
-        printf("%02x", digest[i]);
-      }
-      printf("\r\n");
-    }
+    cmd_hash(CRYPTO_SHA256, cmd + 7);
   }
   else if (strncmp(cmd, "sha224 ", 7) == 0)
   {
-    const char *msg = cmd + 7;
-    uint8_t digest[CMOX_SHA224_SIZE];
-    size_t digest_len = 0;
-
-    cmox_hash_retval_t rv = cmox_hash_compute(CMOX_SHA224_ALGO,
-                                              (const uint8_t *)msg, strlen(msg),
-                                              digest, CMOX_SHA224_SIZE,
-                                              &digest_len);
-    if (rv != CMOX_HASH_SUCCESS)
-    {
-      printf("SHA-224 error\r\n");
-    }
-    else
-    {
-      for (size_t i = 0; i < digest_len; i++)
-      {
-        printf("%02x", digest[i]);
-      }
-      printf("\r\n");
-    }
+    cmd_hash(CRYPTO_SHA224, cmd + 7);
   }
   else if (strncmp(cmd, "aesenc ", 7) == 0)
   {
@@ -290,6 +440,13 @@ static void shell_execute(char *cmd)
   else if (strncmp(cmd, "aesdec ", 7) == 0)
   {
     cmd_aesdec(cmd + 7);
+  }
+  else if (strcmp(cmd, "readkey") == 0)
+  {
+    printf("Reading the AES key directly from the shell...\r\n");
+    volatile const uint8_t *p = aes_key;
+    uint8_t b = p[0];                 /* with the MPU on, this must fault */
+    printf("key byte 0 = %02x : NOT PROTECTED\r\n", b);
   }
   else
   {

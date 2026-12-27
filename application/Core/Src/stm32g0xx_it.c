@@ -22,6 +22,7 @@
 #include "stm32g0xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#define SVC_Handler CubeMX_SVC_Handler_unused
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -84,7 +85,17 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+	  {
+	    /* An MPU violation by the unprivileged shell ends up here */
+	    const char *m = "\r\n*** HardFault: access blocked by the MPU. Resetting... ***\r\n";
+	    while (*m != '\0')
+	    {
+	      while ((USART2->ISR & USART_ISR_TXE_TXFNF) == 0U) { }
+	      USART2->TDR = (uint8_t)*m++;
+	    }
+	    while ((USART2->ISR & USART_ISR_TC) == 0U) { }
+	    NVIC_SystemReset();
+	  }
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {
