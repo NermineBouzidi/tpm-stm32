@@ -524,6 +524,11 @@ int main(void)
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("\r\nApplication v1.0 started\r\n");
   HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+
+  mpu_init();            /* lock the AES key page against unprivileged code */
+  drop_privilege();      /* from now on, the shell runs unprivileged        */
+
+  printf("[MPU] enabled: the shell is unprivileged, the AES key page is locked\r\n");
   printf("Type help\r\n> ");
   /* USER CODE END 2 */
 
