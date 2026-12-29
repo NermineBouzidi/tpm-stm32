@@ -1,6 +1,6 @@
 # TPM-like system on STM32 (NUCLEO-G070RB)
 
-Embedded Security mini-project, 3ING ISEOC.
+Embedded Security mini-project.
 
 **Team:** Nermine BOUZIDI, Nourhen KHELIFI
 
